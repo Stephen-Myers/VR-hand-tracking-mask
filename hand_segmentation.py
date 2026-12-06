@@ -169,7 +169,7 @@ def overlay(image, mask, rgba=(0, 255, 0, 100)):
     return draw_mask(image, mask, draw_zero=False, alpha=0.5, colors_dict={"255": list(rgba)})
 
 
-def run_stream(source, headless=False, save_path=None):
+def run_stream(source, headless=False, save_path=None, width=None):
     """Live mode: source is a camera index (int) or a video file path."""
     cap = cv2.VideoCapture(source)
     if not cap.isOpened():
@@ -187,6 +187,8 @@ def run_stream(source, headless=False, save_path=None):
     try:
         while True:
             ok, frame = cap.read()
+            if ok and width and frame.shape[1] != width:
+                frame = cv2.resize(frame, (width, round(frame.shape[0] * width / frame.shape[1])), interpolation=cv2.INTER_AREA)
             if not ok:
                 if not is_file:
                     print("Camera returned no frame; stopping.")
@@ -302,6 +304,7 @@ if __name__ == "__main__":
     parser.add_argument("--video", help="Run live mode on a video file instead of the dataset.")
     parser.add_argument("--headless", action="store_true", help="Live mode: no window (for batch runs).")
     parser.add_argument("--save", help="Live mode: write the overlay video to this .mp4 path.")
+    parser.add_argument("--width", type=int, help="Live mode: scale frames to this width first (Ego2Hands is 800).")
     parser.add_argument("--kernel", choices=list(KERNEL_SHAPES), default="rect", help="Shape of the edge-cleanup kernels.")
     parser.add_argument("--seed", type=int, default=0, help="Random seed for the colour sampling (repeatable runs).")
     parser.add_argument("--camera", type=int, nargs="?", const=0, default=None,
@@ -321,8 +324,8 @@ if __name__ == "__main__":
 
     with mp_hands.Hands(min_detection_confidence=0.6, min_tracking_confidence=0.6, max_num_hands=2, static_image_mode=False) as hands:
         if args.video is not None:
-            run_stream(args.video, args.headless, args.save)
+            run_stream(args.video, args.headless, args.save, args.width)
         elif args.camera is not None:
-            run_stream(args.camera, args.headless, args.save)
+            run_stream(args.camera, args.headless, args.save, args.width)
         else:
             run_dataset(args.seqs, args.iters, args.show)

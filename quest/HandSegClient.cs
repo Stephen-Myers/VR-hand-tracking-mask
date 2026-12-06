@@ -28,8 +28,8 @@ public class HandSegClient : MonoBehaviour
     [Tooltip("Renderer that shows the camera image with the mask (MaskOverlay shader).")]
     public Renderer display;
 
-    [Tooltip("Width frames are scaled to before sending. Smaller = faster; 640 is a good start.")]
-    public int sendWidth = 640;
+    [Tooltip("Width frames are scaled to before sending. 800 matches the width the kernels were tuned for (see results.md).")]
+    public int sendWidth = 800;
 
     [Range(10, 100)] public int jpegQuality = 75;
 

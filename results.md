@@ -61,3 +61,24 @@ Conclusion: the zone-cut IoU (the paper's measure) fits for comparing cleanup st
 ```
 
 On sequence 8 made into a 30 FPS clip: 250 frames, no hand found in 16.0%, 44.2 segmentation FPS, 31.7 FPS overall (including video decoding and drawing the overlay).
+
+## Quest 3 passthrough recording
+
+A 31-second passthrough recording from the Quest 3 (2064×1440, 29 FPS, 907 frames, desk scene, indoor light), run through video mode. There's no ground truth, so these are detection and speed numbers plus a visual check.
+
+```powershell
+.\.venv\Scripts\python.exe hand_segmentation.py --video quest_clip.mp4 --headless --width 800 --save quest_overlay.mp4
+```
+
+| Input width | No hand found | Segmentation FPS | Overall FPS |
+|---|---|---|---|
+| 2064 (full) | 18.0% | 19.6 (51.1 ms) | 7.7 |
+| 800 (`--width 800`) | 17.8% | 45.5 (22.0 ms) | 25.8 |
+
+![800 px (left) vs full resolution (right)](figures/quest_800_vs_full.jpg)
+
+**Findings**
+- **Scale frames down to 800 px wide.** It's 2.3× faster, and it gives *fuller* masks. At full resolution the fixed-size kernels (13×13, 7×7, 21×21) are small compared with the hand, so the mask has gaps and misses the edges. The kernel sizes were tuned for Ego2Hands at 800 px. On the headset, send frames at around 800 px rather than native resolution.
+- At 800 px the mask covers both hands and fingers well. It has blocky edges, extends a little onto the wrist, and in some frames spills onto skin-coloured objects next to a hand.
+- The Quest draws its own white hand outline into the passthrough recording. The method still finds those hands, and the line sits mostly inside the mask.
+- About 18% of frames have no detected hand, about the same as Ego2Hands sequence 8 (16%). I haven't checked which frames these are; hands entering, leaving or cut off at the edge are the likely cause.
