@@ -82,3 +82,28 @@ A 31-second passthrough recording from the Quest 3 (2064×1440, 29 FPS, 907 fram
 - At 800 px the mask covers both hands and fingers well. It has blocky edges, extends a little onto the wrist, and in some frames spills onto skin-coloured objects next to a hand.
 - The Quest draws its own white hand outline into the passthrough recording. The method still finds those hands, and the line sits mostly inside the mask.
 - About 18% of frames have no detected hand, about the same as Ego2Hands sequence 8 (16%). I haven't checked which frames these are; hands entering, leaving or cut off at the edge are the likely cause.
+
+## Lighting (Quest 3 recordings)
+
+Three passthrough recordings of the same desk scene, all run with `--width 800`. "Lightness" is the average CIELab L* (0 = black, 100 = white) over every 10th frame.
+
+| Clip | Lightness L* | Frames | No hand found | Segmentation FPS |
+|---|---|---|---|---|
+| Dark (`nolightoculusvid`) | 12.2 | 578 | **100%** | 67.9 |
+| Normal (`sidequest-stream-…`) | 27.9 | 907 | 17.8% | 45.5 |
+| Bright (`brightlightoculusvid`) | 36.2 | 573 | 49.6% (about 36% once the first 4 s of menu are removed) | 52.5 |
+
+![Lighting comparison](figures/lighting.jpg)
+
+**Dark.** MediaPipe found no hands in any frame, so the method produces nothing. The colour model never runs, because it needs MediaPipe's landmarks first. Meanwhile **the Quest's own hand tracking still worked**: it draws its grey virtual hand in the same frames. It uses infrared-sensitive tracking cameras that don't need visible light. This is the strongest argument for the on-headset version (option B), which uses Quest hand tracking in place of MediaPipe. The colour step would still struggle at this light level, but the landmark step wouldn't fail.
+
+**Bright.** Look at the raw miss rate per 2-second stretch before drawing conclusions:
+- 0–4 s: the recording starts inside the Quest menu (VR, no passthrough), so there are no hands to find.
+- 4–17 s, hands in view: hands found in about 76% of frames (38–100% per 2-second stretch). The misses cluster where the hands pass in front of a bright desk lamp.
+- 17–20 s: the hands are mostly out of view.
+
+When hands are found, the masks look as good as in normal light. Next to the lamp, the mask spills onto the brightly lit wall, which comes out close to skin colour. Ignoring lightness (L) doesn't prevent this, because glare also shifts the a and b colour channels.
+
+**Speed** rises in the darker clips because MediaPipe finds fewer hands, which leaves less work for the later steps. These FPS figures measure how much work each clip needed, not how fast the method is in each lighting condition.
+
+**Limits:** one clip per condition, no ground truth, and the start and end of each clip (menu, hands out of view) aren't trimmed. The miss rates combine lighting effects with frames that have no hands in them. Trimming the clips to the stretches with hands in view would make the comparison cleaner.
