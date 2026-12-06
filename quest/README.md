@@ -26,22 +26,23 @@ Testing without the headset (already done; results below):
 .\.venv\Scripts\python.exe stream_client.py clip.mp4 --save roundtrip.mp4
 ```
 
-## 2. Unity app (do these yourself)
+## 2. Unity app (Meta's CameraViewer sample)
 
-I couldn't check exact Meta menu names and package versions from here. Follow Meta's current Passthrough Camera API docs where they differ from these steps.
+The project is Meta's `Unity-PassthroughCameraApiSamples` (Unity 6000.0.66f2), cloned next to this repo. `HandSegClient.cs` and `MaskOverlay.shader` are copied into its `Assets/HandSeg/` folder. The copies in this repo are the master versions; copy them again after any change.
 
-1. **Headset:** turn on developer mode in the Meta Horizon phone app and update to the latest Horizon OS. The Passthrough Camera API needs a 2025 or later version.
-2. **Project:** start from Meta's Passthrough Camera API Unity samples (on GitHub), which already open the camera and handle the camera permission. Build one sample to the headset unchanged first, to confirm the camera works.
-3. **Add the client:**
-   - Copy `HandSegClient.cs` and `MaskOverlay.shader` into the project's `Assets` folder.
-   - Make a Quad about 1 m in front of the camera rig. Give it a material that uses the `HandSeg/MaskOverlay` shader.
-   - Add `HandSegClient` to any object. Set **Server Host** to the PC's address, **Display** to the Quad, and **Source** to the sample's camera texture.
-   - The sample creates the camera texture in code, so you'll likely need one line where it does that, such as `client.source = <its texture>;`.
-4. **Permissions:** make sure the Android manifest includes `android.permission.INTERNET`. It's usually there by default.
-5. **Network:** the headset and PC must be on the same Wi-Fi network. Guest or university networks often block traffic between devices. A phone hotspot works as a fallback.
-6. **Build and run.** The server prints `Client connected`. If the `--show` window shows the image upside down, tick **Flip Vertical** on the component.
+1. **Build the sample unchanged first.** Open `Assets/PassthroughCameraApiSamples/CameraViewer/CameraViewer.unity`. Build and run it to the Quest (File → Build Profiles → Android → Build And Run), and check that the camera image appears. Don't continue until it does.
+2. **Material:** in `Assets/HandSeg`, right-click → Create → Material, name it `MaskOverlay`, and set its Shader to `HandSeg/MaskOverlay`.
+3. **Add the client:** in the CameraViewer scene, select the object with `CameraViewerManager` and click Add Component → `HandSegClient`. Then set:
+   - **Server Host:** the PC's Wi-Fi IPv4 address (`ipconfig`)
+   - **Camera Access:** drag in the same `PassthroughCameraAccess` that `CameraViewerManager` uses
+   - **Raw Image:** drag in the same RawImage that `CameraViewerManager` uses
+   - **Overlay Material:** the `MaskOverlay` material
+   - **Status Text** (optional): any UI Text in the scene. Don't use the sample's debug text, which it overwrites every frame.
+4. **Internet permission:** Edit → Project Settings → Player → Android → Other Settings → **Internet Access: Require**.
+5. **Network:** the headset and PC must be on the same Wi-Fi network, and that network must allow devices to reach each other. University networks (10.x addresses) often block this. A phone hotspot that both devices join is the reliable fallback; check `ipconfig` again after switching, because the PC's address changes.
+6. Start the server with `--show`, then build and run. The server should print `Client connected`. If its window shows the image upside down, tick **Flip Vertical**.
 
-`HandSegClient` exposes `lastServerMs`, `lastRoundTripMs` and `maskFps`. Show them on a UI text in the headset to get live numbers for the report.
+Note: the frame is read back and turned into a JPEG on Unity's main thread, which costs a few milliseconds per sent frame. If the headset stutters, lower **Send Width** or **Jpeg Quality**.
 
 ## 3. Results from the local round-trip test
 

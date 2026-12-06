@@ -1,10 +1,12 @@
 // Unity client for stream_server.py (Quest 3 prototype).
 //
-// Attach to any GameObject. Set `source` to the passthrough camera texture (in Meta's Passthrough
-// Camera API Unity samples this is the WebCamTexture the sample creates), and `display` to a
-// Renderer (e.g. a Quad in front of the user) whose material uses quest/MaskOverlay.shader.
+// Written for Meta's Unity-PassthroughCameraApiSamples, CameraViewer scene:
+//   - cameraAccess: the scene's PassthroughCameraAccess component (the camera feed)
+//   - rawImage:     the scene's RawImage that shows the feed
+//   - overlayMaterial: a material using the HandSeg/MaskOverlay shader
 // The script sends a downscaled JPEG of the camera image to the PC, receives the hand mask, and
-// puts both on the display material (_MainTex = camera, _MaskTex = mask).
+// shows the frame with the mask tinted on top (_MainTex = camera, _MaskTex = mask).
+// Alternatively set `source` to any camera Texture and `display` to a Renderer (e.g. a Quad).
 //
 // Networking runs on a background thread; only one frame is in flight at a time, so a slow
 // network lowers the mask rate but never builds up a queue (latency stays bounded).
@@ -14,7 +16,9 @@ using System;
 using System.IO;
 using System.Net.Sockets;
 using System.Threading;
+using Meta.XR;
 using UnityEngine;
+using UnityEngine.UI;
 
 public class HandSegClient : MonoBehaviour
 {
@@ -22,10 +26,22 @@ public class HandSegClient : MonoBehaviour
     public string serverHost = "192.168.1.100";
     public int serverPort = 5005;
 
-    [Tooltip("Camera texture to segment, e.g. the WebCamTexture from Meta's passthrough camera sample.")]
+    [Tooltip("The scene's PassthroughCameraAccess component. Its texture is used as the source.")]
+    public PassthroughCameraAccess cameraAccess;
+
+    [Tooltip("The scene's RawImage that shows the camera feed; it will show the frame plus mask.")]
+    public RawImage rawImage;
+
+    [Tooltip("Material using the HandSeg/MaskOverlay shader (needed for rawImage).")]
+    public Material overlayMaterial;
+
+    [Tooltip("Optional text that shows timing in the headset.")]
+    public Text statusText;
+
+    [Tooltip("Other option: any camera texture. Filled from cameraAccess when that is set.")]
     public Texture source;
 
-    [Tooltip("Renderer that shows the camera image with the mask (MaskOverlay shader).")]
+    [Tooltip("Other option: a Renderer (e.g. a Quad) whose material uses the MaskOverlay shader.")]
     public Renderer display;
 
     [Tooltip("Width frames are scaled to before sending. 800 matches the width the kernels were tuned for (see results.md).")]
@@ -51,10 +67,28 @@ public class HandSegClient : MonoBehaviour
     float serverMs, rttMs;
     int masksThisSecond; float fpsTimer;
 
+    static HandSegClient active;   // only one client may talk to the server
+
     void Start()
     {
+        if (cameraAccess == null && source == null)
+        {
+            Debug.LogWarning($"HandSegClient on '{name}' has no Camera Access or Source; disabling it.");
+            enabled = false;
+            return;
+        }
+        if (active != null && active != this)
+        {
+            Debug.LogWarning($"HandSegClient on '{name}' is a duplicate of the one on '{active.name}'; disabling it.");
+            enabled = false;
+            return;
+        }
+        active = this;
+
         maskTex = new Texture2D(2, 2, TextureFormat.R8, false);
         shownFrame = new Texture2D(2, 2, TextureFormat.RGB24, false);
+        if (rawImage != null && overlayMaterial != null)
+            rawImage.material = new Material(overlayMaterial);
         running = true;
         worker = new Thread(NetworkLoop) { IsBackground = true };
         worker.Start();
@@ -62,6 +96,9 @@ public class HandSegClient : MonoBehaviour
 
     void Update()
     {
+        if (source == null && cameraAccess != null && cameraAccess.IsPlaying)
+            source = cameraAccess.GetTexture();
+
         // 1. Hand a new frame to the worker when it is idle.
         if (source != null && source.width > 16)
         {
@@ -82,17 +119,32 @@ public class HandSegClient : MonoBehaviour
             if (resultPng != null) { png = resultPng; frameJpg = pendingFrameJpg; resultPng = null; }
             lastServerMs = serverMs; lastRoundTripMs = rttMs;
         }
-        if (png != null && display != null)
+        if (png != null)
         {
             maskTex.LoadImage(png);
             shownFrame.LoadImage(frameJpg);
-            display.material.SetTexture("_MaskTex", maskTex);
-            display.material.SetTexture("_MainTex", shownFrame);
+            if (rawImage != null)
+            {
+                rawImage.texture = shownFrame;   // RawImage feeds this to the material as _MainTex
+                rawImage.material.SetTexture("_MaskTex", maskTex);
+                rawImage.SetMaterialDirty();
+            }
+            if (display != null)
+            {
+                display.material.SetTexture("_MaskTex", maskTex);
+                display.material.SetTexture("_MainTex", shownFrame);
+            }
             masksThisSecond++;
         }
 
         fpsTimer += Time.deltaTime;
-        if (fpsTimer >= 1f) { maskFps = masksThisSecond / fpsTimer; masksThisSecond = 0; fpsTimer = 0; }
+        if (fpsTimer >= 1f)
+        {
+            maskFps = masksThisSecond / fpsTimer; masksThisSecond = 0; fpsTimer = 0;
+            if (statusText != null)
+                statusText.text = source == null ? "Waiting for camera..."
+                    : $"mask {maskFps:0.0} FPS | server {lastServerMs:0.0} ms | round trip {lastRoundTripMs:0} ms";
+        }
     }
 
     byte[] EncodeFrame()
@@ -169,6 +221,7 @@ public class HandSegClient : MonoBehaviour
 
     void OnDestroy()
     {
+        if (active == this) active = null;
         running = false;
         worker?.Join(500);
         if (scaled != null) scaled.Release();

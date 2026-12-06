@@ -12,6 +12,7 @@ Shader "HandSeg/MaskOverlay"
     SubShader
     {
         Tags { "RenderType"="Opaque" }
+        Cull Off  // UI RawImage quads can face either way
         Pass
         {
             CGPROGRAM

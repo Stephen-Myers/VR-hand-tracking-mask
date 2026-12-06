@@ -39,6 +39,7 @@ def recv_exact(conn, n):
 def serve_client(conn, show):
     n_frames = 0
     seg_total = 0.0
+    t_first = t_last = None
     while True:
         (length,) = struct.unpack("<I", recv_exact(conn, 4))
         if length == 0:
@@ -55,6 +56,9 @@ def serve_client(conn, show):
         seg_ms = (time.time() - t0) * 1000
         n_frames += 1
         seg_total += seg_ms
+        t_last = time.time()
+        if t_first is None:
+            t_first = t_last
 
         ok, png = cv2.imencode(".png", mask[:, :, 0])
         conn.sendall(struct.pack("<I", len(png)) + png.tobytes() + struct.pack("<f", seg_ms))
@@ -62,7 +66,8 @@ def serve_client(conn, show):
         if show:
             cv2.imshow("server: overlay", hs.overlay(frame, mask))
             cv2.waitKey(1)
-    return n_frames, seg_total
+    active = (t_last - t_first) if n_frames > 1 else 0.0
+    return n_frames, seg_total, active
 
 
 def main():
@@ -84,18 +89,33 @@ def main():
             srv.bind((args.host, args.port))
             srv.listen(1)
             print(f"Listening on {args.host}:{args.port}  (Ctrl+C to stop)", flush=True)
-            while True:
-                conn, addr = srv.accept()
-                conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-                print(f"Client connected: {addr[0]}", flush=True)
-                try:
-                    with conn:
-                        n, seg = serve_client(conn, args.show)
-                except (ConnectionError, ValueError) as e:
-                    print(f"Connection ended: {e}", flush=True)
-                    continue
-                if n:
-                    print(f"Client done: {n} frames, segmentation {seg / n:.1f} ms/frame", flush=True)
+            srv.settimeout(0.1)  # wake up regularly so the window stays responsive and Ctrl+C works
+            try:
+                while True:
+                    try:
+                        conn, addr = srv.accept()
+                    except socket.timeout:
+                        if args.show:
+                            cv2.waitKey(1)
+                        continue
+                    conn.settimeout(None)
+                    conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                    print(f"Client connected: {addr[0]}", flush=True)
+                    n = 0
+                    try:
+                        with conn:
+                            n, seg, active = serve_client(conn, args.show)
+                    except Exception as e:  # one bad client must not stop the server
+                        print(f"Connection ended: {type(e).__name__}: {e}", flush=True)
+                    if args.show:
+                        cv2.destroyAllWindows()
+                        cv2.waitKey(1)
+                    if n:
+                        fps = f", {(n - 1) / active:.1f} frames/s received" if active > 0 else ""
+                        print(f"Client done: {n} frames, segmentation {seg / n:.1f} ms/frame{fps}", flush=True)
+                    print("Waiting for the next connection...", flush=True)
+            except KeyboardInterrupt:
+                print("Server stopped (Ctrl+C).", flush=True)
 
 
 if __name__ == "__main__":
