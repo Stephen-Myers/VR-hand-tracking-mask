@@ -82,6 +82,13 @@ def draw_mask(image, mask, draw_zero=False, alpha=1.0, colors_dict=None):
 
 
 if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description="Hand segmentation on Ego2Hands eval sequences.")
+    parser.add_argument("--show", action="store_true", help="Show windows and wait for a key on each frame.")
+    parser.add_argument("--iters", type=int, default=1, help="Times to process each frame (timing only).")
+    parser.add_argument("--seqs", type=int, nargs="+", default=[8], help="Ego2Hands eval sequence numbers.")
+    args = parser.parse_args()
+
     # Mediapipe settings
     mp_hands = mp.solutions.hands
     import custom_drawing
@@ -98,10 +105,13 @@ if __name__ == "__main__":
         kernel_closing = cv2.getStructuringElement(cv2.MORPH_RECT, (13, 13))  # np.ones((9, 9), np.uint8)
         kernel_dilation2 = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))  # np.ones((3, 3), np.uint8)
       
-        for dir in [f"Ego2Hands_eval/eval_seq{i}_imgs/" for i in range(8, 9)]:
+        for dir in [f"Ego2Hands_eval/eval_seq{i}_imgs/" for i in args.seqs]:
 
             dir_ious = []
             image_ious = []
+            dir_t0 = time.time()
+            n_frames = 0
+            seg_time = 0.0  # time inside segmentation only (excludes loading, scoring, display)
 
             print(dir)
 
@@ -122,14 +132,14 @@ if __name__ == "__main__":
                 acc_cvt = 0
                 t0 = time.time()
 
-                iters = 100
+                iters = args.iters
+                n_frames += 1
 
                 for i in range(iters):
 
                     # Stage 1: Get landmark mask from Mediapipe
-                    skeleton, out = extract_hands(image)
                     mp_0 = time.time()
-                    # skeleton = extract_hands(image)
+                    skeleton, out = extract_hands(image)
                     acc_mp += (time.time() - mp_0)
 
                     cvt_0 = time.time()
@@ -148,7 +158,7 @@ if __name__ == "__main__":
                     try:
                         # Convert image to hsv
                         cvt_0 = time.time()
-                        hsv_image = cv2.cvtColor(image, cv2.COLOR_RGB2LAB)
+                        hsv_image = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
                         acc_cvt += (time.time() - cvt_0)
 
                         ranges_0 = time.time()
@@ -192,21 +202,22 @@ if __name__ == "__main__":
                         acc_morp += (time.time() - morp_0)
 
                         error = False
-                    except:
+                    except ValueError:
+                        # No landmark pixels (no hand detected): empty sample array
                         mask_hsv = np.zeros_like(ground_truth)
-                        print("Error")
                         error = True
 
                 end_t = time.time()
+                seg_time += end_t - t0
 
+                if args.show or iters > 1:
+                    print(f"Mediapipe ms: {acc_mp/iters*1000}")
+                    print(f"Morp ms: {acc_morp/iters*1000}")
+                    print(f"Cvt ms: {acc_cvt/iters*1000}")
+                    print(f"Ranges ms: {acc_ranges/iters*1000}")
+                    print(f"total ms: {(end_t-t0)/iters*1000}")
 
-                print(f"Mediapipe ms: {acc_mp/iters*1000}")
-                print(f"Morp ms: {acc_morp/iters*1000}")
-                print(f"Cvt ms: {acc_cvt/iters*1000}")
-                print(f"Ranges ms: {acc_ranges/iters*1000}")
-                print(f"total ms: {(end_t-t0)/iters*1000}")
-
-                if False:
+                if True:
                     ground_truth = ground_truth & cv2.cvtColor(mask_s2, cv2.COLOR_GRAY2RGB)
                     js = jaccard_score(ground_truth.flatten(), mask_hsv.flatten(), pos_label=255, zero_division=0)
                     if not error:
@@ -215,7 +226,7 @@ if __name__ == "__main__":
                         image_ious.append((image_path, js))
                 # print(f"IoU: {js}")
 
-                if True:
+                if args.show:
                     cv2.imshow("MP", out)
                     # cv2.imshow("Stage 1", skeleton_binary)
                     cv2.imshow("Stage 2", mask_s2)
@@ -236,8 +247,16 @@ if __name__ == "__main__":
                     cv2.imshow("output", masked_output)
                     cv2.waitKey(0)
 
-            print(f"FPS: {len([f for f in os.listdir(dir) if len(f) == 9])/(time.time() - t0)}")
-            print(np.mean(dir_ious), np.std(dir_ious))
-            print(sorted(image_ious[:5], key=lambda x: x[1], reverse=True))
+            if n_frames:
+                # Segmentation-only FPS: comparable to the paper's figure
+                print(f"Segmentation FPS: {n_frames * iters / seg_time:.1f} ({seg_time / (n_frames * iters) * 1000:.1f} ms/frame)")
+            if not args.show:
+                # Wall-clock FPS over the whole run (includes image loading and IoU scoring)
+                print(f"Overall FPS: {n_frames * iters / (time.time() - dir_t0):.1f}")
+            if dir_ious:
+                print(f"Sequence IoU: mean {np.mean(dir_ious):.4f}, std {np.std(dir_ious):.4f}")
+                print("Best 5:", sorted(image_ious, key=lambda x: x[1], reverse=True)[:5])
+                print("Worst 5:", sorted(image_ious, key=lambda x: x[1])[:5])
 
-        print(np.mean(ious), np.std(ious))
+        if ious:
+            print(f"Overall IoU: mean {np.mean(ious):.4f}, std {np.std(ious):.4f} over {len(ious)} frames")
