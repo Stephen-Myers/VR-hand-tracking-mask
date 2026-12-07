@@ -107,3 +107,27 @@ When hands are found, the masks look as good as in normal light. Next to the lam
 **Speed** rises in the darker clips because MediaPipe finds fewer hands, which leaves less work for the later steps. These FPS figures measure how much work each clip needed, not how fast the method is in each lighting condition.
 
 **Limits:** one clip per condition, no ground truth, and the start and end of each clip (menu, hands out of view) aren't trimmed. The miss rates combine lighting effects with frames that have no hands in them. Trimming the clips to the stretches with hands in view would make the comparison cleaner.
+
+## Live Quest 3 prototype
+
+Live run: the Quest 3 passthrough camera (Meta's CameraViewer sample plus `HandSegClient`) sends frames over university Wi-Fi to `stream_server.py` on the PC, and the mask is shown in the headset. Frames are sent 800 px wide as JPEG, quality 75. Server output for one session, about 82 s:
+
+| Measure | Value |
+|---|---|
+| Frames processed | 1053 |
+| Segmentation on PC | 26.3 ms/frame (about 38 FPS possible) |
+| Live mask rate in headset | **12.8 FPS** (about 78 ms per frame) |
+
+**Where the time goes.** The client keeps only one frame in flight, so each mask costs one full cycle of about 78 ms. Segmentation accounts for 26 ms of that. The other ~52 ms is split between the Wi-Fi round trip, JPEG encoding on the headset's main thread, PNG/JPEG decoding, and waiting for the next Unity frame. I haven't measured these parts separately; the client's `lastRoundTripMs` would split network time from headset time.
+
+**Ways to speed it up (not tried):**
+- Keep two frames in flight, so the network and the PC overlap.
+- Read frames back with `AsyncGPUReadback` and encode them off the main thread.
+- Send smaller frames (`Send Width` 640) or lower JPEG quality.
+- Use a 5 GHz network or a phone hotspot in place of the university Wi-Fi.
+
+**Limits:**
+- The mask is shown on a floating camera panel, not lined up with the user's real hands.
+- The connection to the PC adds delay.
+- In this setup the headset is only a camera and a display.
+- An on-headset version would run the colour model and cleanup steps on the Quest, using Quest hand tracking in place of MediaPipe. That removes the network trip and also works in the dark, where the Quest's tracking kept working (see Lighting).
