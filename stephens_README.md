@@ -57,3 +57,20 @@ The first window is slow because each frame is segmented 100 times before anythi
 - Show the mask as an occlusion overlay on that video.
 - Change the edge-cleanup kernels from rectangles to another shape and compare the results.
 - Test the same program in dark, normal, and bright lighting.
+
+## Options
+
+| Option | Effect |
+|---|---|
+| (none) | Run sequence 8 with no windows and print IoU and FPS |
+| `--show` | Show the old debug windows and wait for a key on each frame |
+| `--seqs 8 9` | Ego2Hands sequences to run |
+| `--iters N` | Process each frame N times (for the per-stage timing printout) |
+| `--seed N` | Seed for the colour sampling. Runs with the same seed give the same result |
+| `--kernel rect\|ellipse\|cross` | Shape of the edge-cleanup kernels |
+| `--video clip.mp4` | Live overlay on a video file |
+| `--camera [index]` | Live overlay from a camera |
+| `--headless` | Live mode without a window |
+| `--save out.mp4` | Live mode: write the overlay video |
+
+Results so far are in `results.md`.

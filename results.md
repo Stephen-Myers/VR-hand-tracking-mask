@@ -1,0 +1,133 @@
+# Results
+
+All runs: Ego2Hands eval sequence 8 (250 frames, 800×448), Python 3.11, `mediapipe==0.10.21`, CPU only.
+IoU is the mean over the 209 frames where MediaPipe found a hand. In the other 41 frames no hand was found, and they aren't scored.
+"Segmentation FPS" times only the segmentation steps (MediaPipe through the final mask). It doesn't include image loading, scoring or display.
+
+## Baseline
+
+```powershell
+.\.venv\Scripts\python.exe hand_segmentation.py --seed 0
+```
+
+| Measure | Value |
+|---|---|
+| IoU (mean ± std) | 0.834 ± 0.056 |
+| Segmentation FPS | 43.6 (22.9 ms per frame) |
+| Paper's figures | IoU 0.869 on all of Ego2Hands, about 90 FPS |
+
+Varying the seed changes the mean IoU by about ±0.001 (0.8335–0.8352 over seeds 0–2). A difference smaller than that is noise.
+
+## Edge-cleanup kernel shape
+
+`--kernel` sets the shape of the cleanup kernels (13×13 close/open and 7×7 dilation). The hand-zone kernels (3×3 and 21×21 dilation) stay square, so every shape uses the same zone.
+
+| Shape | IoU seed 0 | IoU seed 1 | IoU seed 2 | Segmentation FPS |
+|---|---|---|---|---|
+| rect (original) | 0.8335 | 0.8347 | 0.8352 | 43.6 |
+| ellipse | 0.8331 | 0.8355 | 0.8352 | 39.4 |
+| cross | 0.8340 | 0.8352 | 0.8350 | 43.4 |
+
+**Finding:** the shape of the cleanup kernels makes no difference to accuracy that can be measured. Ellipse is about 10% slower, so the square kernels in the paper are the right choice.
+
+### Watch out: changing the zone kernels makes IoU look better than it is
+
+My first version changed *all* kernels, including the hand zone. That seemed to improve IoU: ellipse 0.850 and cross 0.862, against 0.834 for rect. The gain doesn't hold up.
+
+- Scoring follows the authors' code: the ground truth is cut down to the hand zone before IoU is computed. Ego2Hands labels the forearms and both hands, while the method only tries to segment hands MediaPipe detected.
+- Ellipse and cross zone kernels make the zone smaller. That throws away more of the ground truth, so the leftover ground truth is easier to match.
+- Scored against the full ground truth, the ranking reverses:
+
+| Zone + cleanup shape | IoU, cut to zone | IoU, full ground truth | Share of ground truth inside zone |
+|---|---|---|---|
+| rect | 0.834 | 0.470 | 53.7% |
+| ellipse | 0.850 | 0.457 | 51.8% |
+| cross | 0.862 | 0.447 | 50.4% |
+
+The low IoU against the full ground truth comes mostly from forearms and missed hands:
+
+| Hands MediaPipe found | Frames | Share of ground truth inside zone |
+|---|---|---|
+| 0 | 39 | 0% |
+| 1 | 134 | 45% |
+| 2 | 77 | 68% |
+
+Conclusion: the zone-cut IoU (the paper's measure) fits for comparing cleanup steps when the zone is fixed. It isn't valid when the zone itself changes, and it says nothing about missed hands. Report the detection rate alongside it.
+
+## Video mode
+
+```powershell
+.\.venv\Scripts\python.exe hand_segmentation.py --video clip.mp4 --headless --save clip_overlay.mp4
+```
+
+On sequence 8 made into a 30 FPS clip: 250 frames, no hand found in 16.0%, 44.2 segmentation FPS, 31.7 FPS overall (including video decoding and drawing the overlay).
+
+## Quest 3 passthrough recording
+
+A 31-second passthrough recording from the Quest 3 (2064×1440, 29 FPS, 907 frames, desk scene, indoor light), run through video mode. There's no ground truth, so these are detection and speed numbers plus a visual check.
+
+```powershell
+.\.venv\Scripts\python.exe hand_segmentation.py --video quest_clip.mp4 --headless --width 800 --save quest_overlay.mp4
+```
+
+| Input width | No hand found | Segmentation FPS | Overall FPS |
+|---|---|---|---|
+| 2064 (full) | 18.0% | 19.6 (51.1 ms) | 7.7 |
+| 800 (`--width 800`) | 17.8% | 45.5 (22.0 ms) | 25.8 |
+
+![800 px (left) vs full resolution (right)](figures/quest_800_vs_full.jpg)
+
+**Findings**
+- **Scale frames down to 800 px wide.** It's 2.3× faster, and it gives *fuller* masks. At full resolution the fixed-size kernels (13×13, 7×7, 21×21) are small compared with the hand, so the mask has gaps and misses the edges. The kernel sizes were tuned for Ego2Hands at 800 px. On the headset, send frames at around 800 px rather than native resolution.
+- At 800 px the mask covers both hands and fingers well. It has blocky edges, extends a little onto the wrist, and in some frames spills onto skin-coloured objects next to a hand.
+- The Quest draws its own white hand outline into the passthrough recording. The method still finds those hands, and the line sits mostly inside the mask.
+- About 18% of frames have no detected hand, about the same as Ego2Hands sequence 8 (16%). I haven't checked which frames these are; hands entering, leaving or cut off at the edge are the likely cause.
+
+## Lighting (Quest 3 recordings)
+
+Three passthrough recordings of the same desk scene, all run with `--width 800`. "Lightness" is the average CIELab L* (0 = black, 100 = white) over every 10th frame.
+
+| Clip | Lightness L* | Frames | No hand found | Segmentation FPS |
+|---|---|---|---|---|
+| Dark (`nolightoculusvid`) | 12.2 | 578 | **100%** | 67.9 |
+| Normal (`sidequest-stream-…`) | 27.9 | 907 | 17.8% | 45.5 |
+| Bright (`brightlightoculusvid`) | 36.2 | 573 | 49.6% (about 36% once the first 4 s of menu are removed) | 52.5 |
+
+![Lighting comparison](figures/lighting.jpg)
+
+**Dark.** MediaPipe found no hands in any frame, so the method produces nothing. The colour model never runs, because it needs MediaPipe's landmarks first. Meanwhile **the Quest's own hand tracking still worked**: it draws its grey virtual hand in the same frames. It uses infrared-sensitive tracking cameras that don't need visible light. This is the strongest argument for the on-headset version (option B), which uses Quest hand tracking in place of MediaPipe. The colour step would still struggle at this light level, but the landmark step wouldn't fail.
+
+**Bright.** Look at the raw miss rate per 2-second stretch before drawing conclusions:
+- 0–4 s: the recording starts inside the Quest menu (VR, no passthrough), so there are no hands to find.
+- 4–17 s, hands in view: hands found in about 76% of frames (38–100% per 2-second stretch). The misses cluster where the hands pass in front of a bright desk lamp.
+- 17–20 s: the hands are mostly out of view.
+
+When hands are found, the masks look as good as in normal light. Next to the lamp, the mask spills onto the brightly lit wall, which comes out close to skin colour. Ignoring lightness (L) doesn't prevent this, because glare also shifts the a and b colour channels.
+
+**Speed** rises in the darker clips because MediaPipe finds fewer hands, which leaves less work for the later steps. These FPS figures measure how much work each clip needed, not how fast the method is in each lighting condition.
+
+**Limits:** one clip per condition, no ground truth, and the start and end of each clip (menu, hands out of view) aren't trimmed. The miss rates combine lighting effects with frames that have no hands in them. Trimming the clips to the stretches with hands in view would make the comparison cleaner.
+
+## Live Quest 3 prototype
+
+Live run: the Quest 3 passthrough camera (Meta's CameraViewer sample plus `HandSegClient`) sends frames over university Wi-Fi to `stream_server.py` on the PC, and the mask is shown in the headset. Frames are sent 800 px wide as JPEG, quality 75. Server output for one session, about 82 s:
+
+| Measure | Value |
+|---|---|
+| Frames processed | 1053 |
+| Segmentation on PC | 26.3 ms/frame (about 38 FPS possible) |
+| Live mask rate in headset | **12.8 FPS** (about 78 ms per frame) |
+
+**Where the time goes.** The client keeps only one frame in flight, so each mask costs one full cycle of about 78 ms. Segmentation accounts for 26 ms of that. The other ~52 ms is split between the Wi-Fi round trip, JPEG encoding on the headset's main thread, PNG/JPEG decoding, and waiting for the next Unity frame. I haven't measured these parts separately; the client's `lastRoundTripMs` would split network time from headset time.
+
+**Ways to speed it up (not tried):**
+- Keep two frames in flight, so the network and the PC overlap.
+- Read frames back with `AsyncGPUReadback` and encode them off the main thread.
+- Send smaller frames (`Send Width` 640) or lower JPEG quality.
+- Use a 5 GHz network or a phone hotspot in place of the university Wi-Fi.
+
+**Limits:**
+- The mask is shown on a floating camera panel, not lined up with the user's real hands.
+- The connection to the PC adds delay.
+- In this setup the headset is only a camera and a display.
+- An on-headset version would run the colour model and cleanup steps on the Quest, using Quest hand tracking in place of MediaPipe. That removes the network trip and also works in the dark, where the Quest's tracking kept working (see Lighting).

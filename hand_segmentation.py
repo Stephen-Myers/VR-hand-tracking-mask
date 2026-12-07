@@ -81,163 +81,251 @@ def draw_mask(image, mask, draw_zero=False, alpha=1.0, colors_dict=None):
     return img
 
 
+# Structuring elements for the morphology steps. Change the shape here (e.g. cv2.MORPH_ELLIPSE)
+# to compare kernel shapes; every mode uses these.
+KERNEL_SHAPES = {"rect": cv2.MORPH_RECT, "ellipse": cv2.MORPH_ELLIPSE, "cross": cv2.MORPH_CROSS}
+
+
+def set_kernels(shape="rect"):
+    """Set the shape of the edge-cleanup kernels (closing/opening and final dilation).
+    The hand-zone kernels stay rectangular so the zone, which also clips the ground truth
+    during scoring, is the same for every shape and IoU stays comparable."""
+    global kernel_dilation, kernel_dilation_mask, kernel_closing, kernel_dilation2
+    k = KERNEL_SHAPES[shape]
+    kernel_dilation = cv2.getStructuringElement(cv2.MORPH_RECT, (21, 21))
+    kernel_dilation_mask = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
+    kernel_closing = cv2.getStructuringElement(k, (13, 13))
+    kernel_dilation2 = cv2.getStructuringElement(k, (7, 7))
+
+
+set_kernels("rect")
+
+
+def segment(image, timings=None):
+    """
+    Run the full segmentation pipeline on one BGR image.
+    :param timings: optional dict; per-stage seconds are added to keys "mp", "cvt", "ranges", "morp".
+    :return: (mask, mask_s2, out, ok) where mask is a 3-channel 0/255 hand mask, mask_s2 the 1-channel
+    hand zone, out the image with landmarks drawn, and ok False when no hand was found.
+    """
+    if timings is None:
+        timings = {}
+    for k in ("mp", "cvt", "ranges", "morp"):
+        timings.setdefault(k, 0.0)
+
+    # Stage 1: Get landmark mask from Mediapipe
+    t = time.time()
+    skeleton, out = extract_hands(image)
+    timings["mp"] += time.time() - t
+
+    t = time.time()
+    skeleton_gray = cv2.cvtColor(skeleton, cv2.COLOR_BGR2GRAY)
+    _, skeleton_binary = cv2.threshold(skeleton_gray, 1, 255, cv2.THRESH_BINARY)
+    timings["cvt"] += time.time() - t
+
+    # Stage 2: Get hand zone
+    t = time.time()
+    skeleton_binary = cv2.dilate(skeleton_binary, kernel_dilation_mask, iterations=1)
+    mask_s2 = cv2.dilate(skeleton_binary, kernel_dilation, iterations=2)
+    timings["morp"] += time.time() - t
+
+    try:
+        # Stage 3: skin colour model in CIELab (a and b channels; L is ignored)
+        t = time.time()
+        lab_image = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
+        timings["cvt"] += time.time() - t
+
+        t = time.time()
+        landmark_px = np.where(skeleton_binary == 255)
+        masked_a = lab_image[:, :, 1][landmark_px]
+        masked_b = lab_image[:, :, 2][landmark_px]
+        n_samples = 150
+        q1a, q3a = np.percentile(np.random.choice(masked_a, n_samples), [25, 75])
+        q1b, q3b = np.percentile(np.random.choice(masked_b, n_samples), [25, 75])
+
+        factor_a = 0.025
+        factor_b = 0.025
+        mask_a = cv2.inRange(lab_image[:, :, 1], int(q1a * (1 - factor_a)), int(q3a * (1 + factor_a)))
+        mask_b = cv2.inRange(lab_image[:, :, 2], int(q1b * (1 - factor_b)), int(q3b * (1 + factor_b)))
+        mask = (mask_a & mask_b) | skeleton_binary
+        mask = cv2.cvtColor(mask, cv2.COLOR_GRAY2BGR)
+        timings["ranges"] += time.time() - t
+
+        # Stage 4: clean up edges and keep only the hand zone
+        t = time.time()
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel_closing, iterations=1)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel_closing, iterations=1)
+        mask = cv2.dilate(mask, kernel_dilation2, iterations=1)
+        mask = mask & cv2.cvtColor(mask_s2, cv2.COLOR_GRAY2BGR)
+        timings["morp"] += time.time() - t
+        return mask, mask_s2, out, True
+    except ValueError:
+        # No landmark pixels (no hand detected): empty sample array
+        return np.zeros_like(image), mask_s2, out, False
+
+
+def overlay(image, mask, rgba=(0, 255, 0, 100)):
+    # draw_mask converts the colour list in place, so pass a fresh copy each call
+    return draw_mask(image, mask, draw_zero=False, alpha=0.5, colors_dict={"255": list(rgba)})
+
+
+def run_stream(source, headless=False, save_path=None, width=None):
+    """Live mode: source is a camera index (int) or a video file path."""
+    cap = cv2.VideoCapture(source)
+    if not cap.isOpened():
+        raise SystemExit(f"Could not open {source!r}")
+    is_file = isinstance(source, str)
+    writer = None
+
+    n_frames = 0
+    n_no_hand = 0
+    seg_time = 0.0
+    t_start = time.time()
+    seg_fps_avg = None
+    if not headless:
+        print("Press q or Esc in the video window to stop.")
+    try:
+        while True:
+            ok, frame = cap.read()
+            if ok and width and frame.shape[1] != width:
+                frame = cv2.resize(frame, (width, round(frame.shape[0] * width / frame.shape[1])), interpolation=cv2.INTER_AREA)
+            if not ok:
+                if not is_file:
+                    print("Camera returned no frame; stopping.")
+                break
+
+            t0 = time.time()
+            mask, _, _, found = segment(frame)
+            dt = time.time() - t0
+            seg_time += dt
+            n_frames += 1
+            n_no_hand += not found
+
+            # Smoothed on-screen FPS of the segmentation step
+            fps_now = 1.0 / dt if dt > 0 else 0.0
+            seg_fps_avg = fps_now if seg_fps_avg is None else 0.9 * seg_fps_avg + 0.1 * fps_now
+
+            shown = overlay(frame, mask)
+            cv2.putText(shown, f"seg {seg_fps_avg:5.1f} FPS", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 0), 4)
+            cv2.putText(shown, f"seg {seg_fps_avg:5.1f} FPS", (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (255, 255, 255), 2)
+            if save_path:
+                if writer is None:
+                    fps_out = cap.get(cv2.CAP_PROP_FPS) or 30
+                    writer = cv2.VideoWriter(save_path, cv2.VideoWriter_fourcc(*"mp4v"), fps_out, shown.shape[1::-1])
+                writer.write(shown)
+            if not headless:
+                cv2.imshow("Hand segmentation", shown)
+                if cv2.waitKey(1) & 0xFF in (ord("q"), 27):
+                    break
+    finally:
+        cap.release()
+        if writer is not None:
+            writer.release()
+        cv2.destroyAllWindows()
+
+    if n_frames:
+        total = time.time() - t_start
+        print(f"Frames: {n_frames}, no hand found in {n_no_hand} ({n_no_hand / n_frames:.1%})")
+        print(f"Segmentation FPS: {n_frames / seg_time:.1f} ({seg_time / n_frames * 1000:.1f} ms/frame)")
+        print(f"Overall FPS (incl. reading, overlay and display): {n_frames / total:.1f}")
+
+
+def run_dataset(seqs, iters, show):
+    ious = []
+    for dir in [f"Ego2Hands_eval/eval_seq{i}_imgs/" for i in seqs]:
+        dir_ious = []
+        image_ious = []
+        dir_t0 = time.time()
+        n_frames = 0
+        seg_time = 0.0  # time inside segmentation only (excludes loading, scoring, display)
+
+        print(dir)
+
+        for image_path in tqdm.tqdm([f for f in os.listdir(dir) if len(f) == 9]):
+            image_path = dir + image_path
+            mask_path = image_path[:-4] + "_seg.png"
+
+            image = cv2.imread(image_path)
+            ground_truth = cv2.imread(mask_path)
+            _, ground_truth = cv2.threshold(ground_truth, 1, 255, cv2.THRESH_BINARY)
+
+            timings = {}
+            t0 = time.time()
+            for _ in range(iters):
+                mask, mask_s2, out, ok = segment(image, timings)
+            end_t = time.time()
+            seg_time += end_t - t0
+            n_frames += 1
+
+            if show or iters > 1:
+                for k in ("mp", "morp", "cvt", "ranges"):
+                    print(f"{k} ms: {timings[k] / iters * 1000:.2f}")
+                print(f"total ms: {(end_t - t0) / iters * 1000:.2f}")
+
+            ground_truth = ground_truth & cv2.cvtColor(mask_s2, cv2.COLOR_GRAY2BGR)
+            if ok:
+                js = jaccard_score(ground_truth.flatten(), mask.flatten(), pos_label=255, zero_division=0)
+                ious.append(js)
+                dir_ious.append(js)
+                image_ious.append((image_path, js))
+
+            if show:
+                cv2.imshow("MP", out)
+                cv2.imshow("Stage 2", mask_s2)
+                cv2.imshow("masked", image & mask)
+                cv2.imshow("mask a", mask)
+                masked_gt = overlay(image, ground_truth, (0, 0, 255, 100))
+                cv2.imwrite("test_mask.png", masked_gt)
+                cv2.imshow("gt", masked_gt)
+                masked_output = overlay(image, mask)
+                cv2.imwrite("test.png", masked_output)
+                cv2.imwrite("test_mp.png", out)
+                cv2.imshow("output", masked_output)
+                cv2.waitKey(0)
+
+        if n_frames:
+            # Segmentation-only FPS: comparable to the paper's figure
+            print(f"Segmentation FPS: {n_frames * iters / seg_time:.1f} ({seg_time / (n_frames * iters) * 1000:.1f} ms/frame)")
+        if not show:
+            # Wall-clock FPS over the whole run (includes image loading and IoU scoring)
+            print(f"Overall FPS: {n_frames * iters / (time.time() - dir_t0):.1f}")
+        if dir_ious:
+            print(f"Sequence IoU: mean {np.mean(dir_ious):.4f}, std {np.std(dir_ious):.4f}")
+            print("Best 5:", sorted(image_ious, key=lambda x: x[1], reverse=True)[:5])
+            print("Worst 5:", sorted(image_ious, key=lambda x: x[1])[:5])
+
+    if ious:
+        print(f"Overall IoU: mean {np.mean(ious):.4f}, std {np.std(ious):.4f} over {len(ious)} frames")
+
+
 if __name__ == "__main__":
+    import argparse
+    parser = argparse.ArgumentParser(description="Hand segmentation on Ego2Hands eval sequences or a live camera.")
+    parser.add_argument("--video", help="Run live mode on a video file instead of the dataset.")
+    parser.add_argument("--headless", action="store_true", help="Live mode: no window (for batch runs).")
+    parser.add_argument("--save", help="Live mode: write the overlay video to this .mp4 path.")
+    parser.add_argument("--width", type=int, help="Live mode: scale frames to this width first (Ego2Hands is 800).")
+    parser.add_argument("--kernel", choices=list(KERNEL_SHAPES), default="rect", help="Shape of the edge-cleanup kernels.")
+    parser.add_argument("--seed", type=int, default=0, help="Random seed for the colour sampling (repeatable runs).")
+    parser.add_argument("--camera", type=int, nargs="?", const=0, default=None,
+                        help="Run live on a camera (default index 0) instead of the dataset.")
+    parser.add_argument("--show", action="store_true", help="Dataset mode: show windows and wait for a key on each frame.")
+    parser.add_argument("--iters", type=int, default=1, help="Dataset mode: times to process each frame (timing only).")
+    parser.add_argument("--seqs", type=int, nargs="+", default=[8], help="Dataset mode: Ego2Hands eval sequence numbers.")
+    args = parser.parse_args()
+    np.random.seed(args.seed)
+    set_kernels(args.kernel)
+
     # Mediapipe settings
     mp_hands = mp.solutions.hands
     import custom_drawing
     mp_drawing = custom_drawing
     mp_drawing_styles = custom_drawing
 
-
-    # Open mediapipe process
     with mp_hands.Hands(min_detection_confidence=0.6, min_tracking_confidence=0.6, max_num_hands=2, static_image_mode=False) as hands:
-
-        ious = []
-        kernel_dilation = cv2.getStructuringElement(cv2.MORPH_RECT, (21, 21))
-        kernel_dilation_mask = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-        kernel_closing = cv2.getStructuringElement(cv2.MORPH_RECT, (13, 13))  # np.ones((9, 9), np.uint8)
-        kernel_dilation2 = cv2.getStructuringElement(cv2.MORPH_RECT, (7, 7))  # np.ones((3, 3), np.uint8)
-      
-        for dir in [f"Ego2Hands_eval/eval_seq{i}_imgs/" for i in range(8, 9)]:
-
-            dir_ious = []
-            image_ious = []
-
-            print(dir)
-
-            for image_path in tqdm.tqdm([f for f in os.listdir(dir) if len(f) == 9]):  # ["hand_mini.jpg", "00000.png", "00002.png", "00028.png", "00030.png", "00040.png", "00044.png", "00064.png", "00112.png", "00128.png"]:
-
-                image_path = dir + image_path
-                mask_path = image_path[:-4] + "_seg.png"
-
-                image = cv2.imread(image_path)
-                # image = cv2.resize(image, (400, 224))
-                ground_truth = cv2.imread(mask_path)
-                # ground_truth = cv2.resize(ground_truth, (400, 224))
-                _, ground_truth = cv2.threshold(ground_truth, 1, 255, cv2.THRESH_BINARY)
-
-                acc_mp = 0
-                acc_morp = 0
-                acc_ranges = 0
-                acc_cvt = 0
-                t0 = time.time()
-
-                iters = 100
-
-                for i in range(iters):
-
-                    # Stage 1: Get landmark mask from Mediapipe
-                    skeleton, out = extract_hands(image)
-                    mp_0 = time.time()
-                    # skeleton = extract_hands(image)
-                    acc_mp += (time.time() - mp_0)
-
-                    cvt_0 = time.time()
-                    skeleton_gray = cv2.cvtColor(skeleton, cv2.COLOR_BGR2GRAY)
-                    _, skeleton_binary = cv2.threshold(skeleton_gray, 1, 255, cv2.THRESH_BINARY)
-                    acc_cvt += (time.time() - cvt_0)
-
-                    # Stage 2: Get hand zone
-                    morp_0 = time.time()
-                    skeleton_binary = cv2.dilate(skeleton_binary, kernel_dilation_mask, iterations=1)
-                    mask_s2 = cv2.dilate(skeleton_binary, kernel_dilation, iterations=2)
-                    acc_morp += (time.time() - morp_0)
-
-                    error = False
-
-                    try:
-                        # Convert image to hsv
-                        cvt_0 = time.time()
-                        hsv_image = cv2.cvtColor(image, cv2.COLOR_RGB2LAB)
-                        acc_cvt += (time.time() - cvt_0)
-
-                        ranges_0 = time.time()
-                        # Get boolean mask of interest pixels
-                        mask_landmarks = skeleton_binary == 255
-                        # Get hue, saturation and value values in previously selected pixels
-                        masked_hsv = np.where(mask_landmarks != 0)
-                        masked_hue = hsv_image[:, :, 0][masked_hsv]
-                        masked_sat = hsv_image[:, :, 1][masked_hsv]
-                        masked_val = hsv_image[:, :, 2][masked_hsv]
-                        # Get percentiles of each channel values
-                        # This could be further optimized if needed getting the random choice out of only one array
-                        n_samples = 150
-                        # q1h, q3h = np.percentile(np.random.choice(masked_hue, n_samples), [1, 99])      # 1, 99 (CIE)   40, 60 (hsv)
-                        q1s, q3s = np.percentile(np.random.choice(masked_sat, n_samples), [25, 75])      # 25, 75        2, 98
-                        q1v, q3v = np.percentile(np.random.choice(masked_val, n_samples), [25, 75])      # 25, 75        2, 98
-
-                        # Filter image based on calculated percentiles
-                        factorh = 0.0
-                        factors = 0.025
-                        factorv = 0.025
-                        # mask_hue = cv2.inRange(hsv_image[:, :, 0], int(q1h * (1 - factorh)), int(q3h * (1 + factorh)))
-                        mask_sat = cv2.inRange(hsv_image[:, :, 1], int(q1s * (1 - factors)), int(q3s * (1 + factors)))
-                        mask_val = cv2.inRange(hsv_image[:, :, 2], int(q1v * (1 - factorv)), int(q3v * (1 + factorv)))
-                        # mask_hsv = (mask_hue & mask_sat & mask_val) | skeleton_binary  # Take only concordances in the three channels
-                        mask_hsv = (mask_sat & mask_val) | skeleton_binary  # Take only concordances in the three channels
-                        mask_hsv = cv2.cvtColor(mask_hsv, cv2.COLOR_GRAY2RGB)  # Equivalent to cv2.merge((mask_hsv, mask_hsv, mask_hsv))
-                        # Apply a closing operation and a dilation on the mask
-
-                        mask_hsv |= cv2.cvtColor(skeleton_binary, cv2.COLOR_GRAY2RGB)
-
-                        acc_ranges += (time.time() - ranges_0)
-
-                        morp_0 = time.time()
-
-                        mask_hsv = cv2.morphologyEx(mask_hsv, cv2.MORPH_CLOSE, kernel_closing, iterations=1)
-                        mask_hsv = cv2.morphologyEx(mask_hsv, cv2.MORPH_OPEN, kernel_closing, iterations=1)
-                        mask_hsv = cv2.dilate(mask_hsv, kernel_dilation2, iterations=1)
-                        mask_hsv = mask_hsv & cv2.cvtColor(mask_s2, cv2.COLOR_GRAY2RGB)
-
-                        acc_morp += (time.time() - morp_0)
-
-                        error = False
-                    except:
-                        mask_hsv = np.zeros_like(ground_truth)
-                        print("Error")
-                        error = True
-
-                end_t = time.time()
-
-
-                print(f"Mediapipe ms: {acc_mp/iters*1000}")
-                print(f"Morp ms: {acc_morp/iters*1000}")
-                print(f"Cvt ms: {acc_cvt/iters*1000}")
-                print(f"Ranges ms: {acc_ranges/iters*1000}")
-                print(f"total ms: {(end_t-t0)/iters*1000}")
-
-                if False:
-                    ground_truth = ground_truth & cv2.cvtColor(mask_s2, cv2.COLOR_GRAY2RGB)
-                    js = jaccard_score(ground_truth.flatten(), mask_hsv.flatten(), pos_label=255, zero_division=0)
-                    if not error:
-                        ious.append(js)
-                        dir_ious.append(js)
-                        image_ious.append((image_path, js))
-                # print(f"IoU: {js}")
-
-                if True:
-                    cv2.imshow("MP", out)
-                    # cv2.imshow("Stage 1", skeleton_binary)
-                    cv2.imshow("Stage 2", mask_s2)
-
-                    image2 = image & mask_hsv  # cv2.cvtColor(mask_s2, cv2.COLOR_GRAY2RGB) &
-                    cv2.imshow("masked", image2)
-                    cv2.imshow("mask a", mask_hsv)
-                    colors_dict_temp = {"255": [0, 255, 0, 100]}
-                    colors_dict_temp2 = {"255": [0, 0, 255, 100]}
-                    masked_gt = draw_mask(image, cv2.cvtColor(mask_s2, cv2.COLOR_GRAY2RGB) & ground_truth, draw_zero=False, alpha=0.5, colors_dict=colors_dict_temp2)
-                    cv2.imwrite("test_mask.png", masked_gt)
-                    cv2.imshow("gt", masked_gt)
-
-                    # colors_dict_temp = None
-                    masked_output = draw_mask(image, mask_hsv, draw_zero=False, alpha=0.5, colors_dict=colors_dict_temp)
-                    cv2.imwrite("test.png", masked_output)
-                    cv2.imwrite("test_mp.png", out)
-                    cv2.imshow("output", masked_output)
-                    cv2.waitKey(0)
-
-            print(f"FPS: {len([f for f in os.listdir(dir) if len(f) == 9])/(time.time() - t0)}")
-            print(np.mean(dir_ious), np.std(dir_ious))
-            print(sorted(image_ious[:5], key=lambda x: x[1], reverse=True))
-
-        print(np.mean(ious), np.std(ious))
+        if args.video is not None:
+            run_stream(args.video, args.headless, args.save, args.width)
+        elif args.camera is not None:
+            run_stream(args.camera, args.headless, args.save, args.width)
+        else:
+            run_dataset(args.seqs, args.iters, args.show)
