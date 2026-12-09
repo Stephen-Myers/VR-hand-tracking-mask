@@ -8,3 +8,6 @@ Ego2Hands_eval/
 # Python bytecode
 __pycache__/
 *.py[cod]
+
+# Model weights (downloaded, see stephens_README.md)
+models/

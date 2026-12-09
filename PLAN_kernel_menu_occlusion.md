@@ -74,6 +74,15 @@ server -> client: uint32 length, PNG mask, float32 ms, uint8 shape_id_applied
 - Also add a **"hide menu" button or controller shortcut**: the menu shouldn't sit in the recordings or block the hands.
 - Input: the menu has to work with both hands and controllers, because Part 4 tests with controllers in hand.
 
+**2c/2d done (not yet tried in the headset):**
+- Protocol as above, with `uint32 length` first so `length 0` still closes, and shape 255 meaning "keep the server's kernel" (used by `stream_client.py` when no `--kernel` is given).
+- Server: per-kernel summary and change lines.
+- Test client: `--kernel`, `--kernel-size`, and `--cycle N` to switch shapes.
+- `HandSegClient.cs` sends the kernel together with the frame it belongs to, and keeps the kernel the server reports.
+- New `KernelMenu.cs`, added by `HandSegClient` at start (no scene edits needed). It has its own ray test against the panel, so there's no EventSystem setup. It uses Touch controllers only.
+- Tested: server and client on this PC, including switching every 30 frames and ignoring bad requests. Both C# files compile with Unity's compiler against the project's assemblies.
+- Tested on the Quest 3: the menu sits below the camera image (it was moved there because the panel is fixed to the head, and a menu to the side was partly out of view). Every shape and size switched in the headset and on the server.
+
 ### 2e. The same menu on the desktop viewer (decided: build both)
 
 The desktop camera viewer (`--camera` / `--video` in `hand_segmentation.py`, the `run_stream` loop) gets the same menu as the headset, with the same shape and size lists.
@@ -86,6 +95,8 @@ The desktop camera viewer (`--camera` / `--video` in `hand_segmentation.py`, the
 - **`--headless`** ignores the menu and uses `--kernel`/`--kernel-size` as now, so offline batch runs don't change.
 
 This is also the fastest way to test every shape on the webcam before building to the Quest, so do it before the Unity work.
+
+**Done:** `menu_key()` and `draw_menu()` in `hand_segmentation.py`, used by `run_stream`. Keys as above (`[`/`]` step through the presets from any odd start size), kernel picture in green next to the list, a one-line label when hidden, change lines in the terminal, and a per-kernel summary at the end. Tested with simulated key presses on a frame of the Quest clip and with a headless run of the whole clip; the dataset baseline still scores 0.8335. Not tested: pressing the keys by hand in a live window (needs you at the webcam).
 
 ## Part 3: recording in different lighting
 
@@ -122,16 +133,95 @@ Case 7 is worth special attention: `segment()` pools the landmark pixels of **bo
 
 Metrics: there's no ground truth, so use detection rate (share of frames with a hand), FPS, and screenshots of good and bad frames. Optionally hand-label about 10 frames per condition (any paint program, white = hand) to get a rough IoU. That's enough to say "works / partly / fails" with numbers behind it.
 
+## Part 5: other algorithms, and a "hands only" mask view
+
+Goal: see how different segmentation algorithms react to the same kernel cleanup, and look at the result two ways. Menu order (decided): **algorithm**, then **kernel shapes** (and sizes), then the **mask view toggle**.
+
+**Done (not yet tested on the Quest).**
+- Five algorithms: `paper`, `landmarks`, `skin`, `grabcut`, `mobilesam`. MobileSAM runs on the GPU with PyTorch 2.11 + CUDA 12.8; the weights are in `models/`, which git ignores.
+- `--algorithm` works in every mode. The desktop menu has `a` (algorithm) and `m` (overlay / hands only), and the live-mode option `--view`.
+- Protocol byte added; checked with `stream_client.py` against the server for all algorithms.
+- Headset menu: an algorithm row, the shapes, then sizes plus a view toggle. The `MaskOverlay` shader has a `_HandsOnly` mode. Compiled with csc and copied to `Assets/HandSeg/`.
+- Results are in results.md under "Algorithms". Main finding: the paper's 13×13 kernel suits the paper's own rough mask. GrabCut and MobileSAM do best with the smallest kernel, because the cleanup only grows their already-tight masks.
+
+### 5a. The algorithms
+
+Every algorithm makes a rough hand mask; then **the same cleanup** runs on it (close/open with the chosen kernel, final dilation). So the kernel menu works for all of them, and the comparison is about how each algorithm's rough mask responds to the kernels.
+
+| # | Name | Rough mask | Uses MediaPipe | Clipped to hand zone | Expected speed |
+|---|---|---|---|---|---|
+| 1 | `paper` (now) | Adaptive CIELab skin model sampled under the landmarks, OR the skeleton | yes | yes | ~40 FPS |
+| 2 | `landmarks` | MediaPipe only: per hand, the filled outline (convex hull) of the 21 landmarks joined to the thickened skeleton. No colour at all | yes | yes | ~45 FPS |
+| 3 | `skin` | Fixed skin-colour thresholds in YCrCb (the classic Cr 133–173, Cb 77–127). No landmarks | no | no (nothing to clip to) | 100+ FPS |
+| 4 | `grabcut` | OpenCV GrabCut, started from the landmarks: skeleton = sure hand, hand zone = maybe hand, outside = sure background. 2–3 iterations on the zone's bounding box only | yes | yes | likely 5–15 FPS |
+| 5 | `mobilesam` (chosen, see 5b) | MobileSAM prompted per hand with its 21 landmarks and a box around them (15% margin) | yes | yes | 20 FPS on the GPU (measured) |
+
+Notes:
+- **`landmarks` shows what the paper's colour step adds.** It's the same zone and the same detection, with the colour removed.
+- **`skin` shows what the landmarks add.** It will catch skin-coloured background (the wall near the lamp in the bright clip, wood, faces) and works even when MediaPipe misses the hand. It's the only one that can make a mask in frames with no detected hand.
+- **`grabcut` is the slow, "careful" classic.** In the headset it'll show at a low mask rate (one frame in flight), which is a finding in itself.
+- **Scoring:** results.md showed that cutting the ground truth to the hand zone flatters methods with a smaller zone. `skin` has no zone at all, so report **both** the zone-cut IoU (the paper's measure) and IoU against the full ground truth for every algorithm, plus the share of frames with a mask.
+
+### 5b. Popular segmenter (your question)
+
+The best-known general segmenter now is Meta's **Segment Anything (SAM)**. Its small versions can take points as prompts, so MediaPipe's landmarks can tell it where the hand is.
+
+| Option | What it is | Cost | Fit here |
+|---|---|---|---|
+| **MobileSAM** or **SAM 2.1 tiny**, prompted with the landmarks | The SAM family; segments "the object under these points" | Needs PyTorch (a large install) and a model download (~40 MB). On a CPU, probably a few frames per second | Best "modern, popular" comparison. Fine for offline runs on recorded clips; too slow to be pleasant live |
+| **MediaPipe selfie multiclass segmenter** | Google's small model that labels body skin, face, hair and clothes | Works with the MediaPipe we already have, plus a model file (~16 MB). Fast | Labels skin, not hands, so arms and face come with it. Cheap to add |
+
+Both need a download from outside this project, so I'll ask before fetching anything. My suggestion: MobileSAM for the "popular segmenter" slot. It shows what a large learned model does with the same landmarks, which is the most interesting contrast with the paper. Add the selfie segmenter only if it's wanted as a fast learned baseline.
+
+### 5c. Mask toggle (changed: cleanup off / on, still green)
+
+**Changed after the first build.** The mask toggle is meant to be **cleanup off / on**: off is the kernels' mask as it is, on is a cleaned-up mask, still drawn green. Done:
+- `clean_mask()` in `hand_segmentation.py`: keep the pieces touching a hand, fill small holes, median-smooth the outline.
+- It runs on the server, so it adds one more byte to the protocol, both ways.
+- Desktop key `m`; headset **mask clean** button on the bottom row; option `--clean`.
+- On sequence 8 it changes IoU by at most 0.002 and costs about 5 ms per frame (results.md, "Mask cleanup").
+
+The hands-only view below is kept as a separate option: desktop key `v`, headset **view** button.
+
+### Hands-only view (first version of the toggle, kept as an extra)
+
+- **Overlay** (now): the camera image with the mask tinted green.
+- **Hands only** (the original repo's `masked` window): camera pixels where the mask is, black everywhere else. It makes misses and spill much easier to see than the tint does.
+- This is display only, so it needs no protocol change. On the headset, the `MaskOverlay` shader gets a mode switch. On the desktop it's `image & mask`.
+
+### 5d. Python changes
+
+- Split `segment()` into "rough mask" (one function per algorithm, in an ordered `ALGORITHMS` dict, the same pattern as `KERNEL_SHAPES`) and a shared "cleanup" (the kernel steps, then clip to the zone when the algorithm has one).
+- The `paper` path must give exactly the same masks as now (check: IoU 0.8335, seed 0).
+- New option `--algorithm`, available in dataset, video, camera and server modes.
+- `skin` skips MediaPipe completely, so its FPS is honest.
+
+### 5e. Protocol and menus
+
+- Protocol: add one byte for the algorithm, both ways: `uint32 length, uint8 algorithm, uint8 shape, uint8 size, image`, and the reply echoes all three. 255 = keep the server's current one, as for the shape now.
+- **Desktop menu**, in the decided order: an algorithm list at the top (`a` = next algorithm, or `Shift+1`… if that reads better), then the shapes (keys `1`–`0` as now) and sizes (`[` `]`), then the mask view (`m` toggles overlay / hands only). `h` and `q` stay the same.
+- **Headset menu**, in the same order: a row of algorithm buttons, the two rows of shapes, then a row with the sizes and a "Mask: overlay / hands only" toggle button. That's one row more than now (about 5 cm taller). Check it still fits in view below the image; if not, make the rows a little shorter.
+- The top line becomes e.g. "paper · rect 13 · overlay", showing what the server actually used.
+
+### 5f. How to compare
+
+- Sequence 8, every algorithm × every shape at size 13, plus sizes 7/13/21 for the main shapes. Report zone-cut IoU, full-ground-truth IoU, frames with a mask, and FPS.
+- **Kernel sensitivity per algorithm:** the spread of IoU across the kernel shapes. A small spread means the algorithm's rough mask is already clean and the kernel barely matters. A large spread means the kernel is doing real work (expected for `skin` and `landmarks`).
+- **Triangle drift per algorithm:** does every algorithm shift the same ~4 px? The cleanup is the same, so it should, unless an algorithm's rough mask is very different.
+- Quest clips (no ground truth): side-by-side "hands only" frames per algorithm, the same frame each time.
+
 ## Suggested order
 
-1. Part 1 (strip the app). Small, and every later step depends on it.
-2. Part 2b and 2e (shapes in Python + desktop menu). Test every shape on the webcam and on the existing Quest clips before touching Unity. Webcam recordings from the desktop menu can also serve as a second lighting and occlusion set (Parts 3 and 4) without the headset.
-3. Part 2c and 2d (protocol + headset menu).
-4. Add `--record` to the server, then record lighting (Part 3) and occlusion (Part 4) clips in the same sessions to save headset time.
-5. Offline runs over every clip × kernel, then new sections in results.md: "Kernel shapes (extended)", "Lighting (round 2)", "Occlusion: controllers and gloves".
+1. ~~Part 1 (strip the app).~~ Done.
+2. ~~Part 2b and 2e (shapes in Python + desktop menu).~~ Done.
+3. ~~Part 2c and 2d (protocol + headset menu).~~ Done, tested on the Quest.
+4. ~~**Part 5 (algorithms + mask view).**~~ Done; still to try in the headset (rebuild the APK, restart the server).
+5. Add `--record` to the server (raw frames), then record lighting (Part 3) and occlusion (Part 4) clips in the same sessions. Recording raw frames once means every algorithm × kernel can be compared offline on the same footage.
+6. Offline runs over every clip × algorithm × kernel, then new sections in results.md: "Algorithms", "Lighting (round 2)", "Occlusion: controllers and gloves".
 
 ## Open questions for you
 
 - ~~Is the menu meant to be in the headset, on the desktop viewer, or both?~~ Decided: both (2d and 2e).
 - Which gloves do you have? The colours decide which rows of Part 4 are possible.
+- ~~Part 5b: MobileSAM, the MediaPipe selfie segmenter, both, or neither?~~ Decided: MobileSAM, with the GPU build of PyTorch.
 - Should the menu also let you change the **zone** kernels? I'd advise against it (see results.md), unless the point is to show that effect live.
