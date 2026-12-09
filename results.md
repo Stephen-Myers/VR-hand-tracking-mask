@@ -30,6 +30,50 @@ Varying the seed changes the mean IoU by about ±0.001 (0.8335–0.8352 over see
 
 **Finding:** the shape of the cleanup kernels makes no difference to accuracy that can be measured. Ellipse is about 10% slower, so the square kernels in the paper are the right choice.
 
+### More shapes and sizes
+
+Ten shapes (`--kernel`) at three sizes (`--kernel-size`, the close/open kernel; the final dilation scales with it: 7 → 5, 13 → 7, 21 → 11). The hand zone is unchanged, so the IoU values can be compared. Sequence 8, seed 0; at size 13 also seeds 1 and 2.
+
+![Kernel shapes and sizes](figures/kernels.png)
+
+| Shape | IoU, size 7 | IoU, size 13 (seeds 0 / 1 / 2) | IoU, size 21 | FPS 7 / 13 / 21 |
+|---|---|---|---|---|
+| rect | 0.826 | **0.8335 / 0.8347 / 0.8352** | 0.810 | 41.0 / 41.8 / 41.7 |
+| ellipse | 0.819 | 0.8331 / 0.8355 / 0.8352 | 0.820 | 40.5 / 37.8 / 31.5 |
+| cross | 0.815 | 0.8340 / 0.8352 / 0.8350 | **0.833** | 41.7 / 41.3 / 39.6 |
+| diamond | 0.815 | 0.8311 / 0.8329 / 0.8326 | 0.826 | 41.2 / 38.0 / 34.0 |
+| triangle | 0.808 | **0.7931 / 0.7946 / 0.7944** | **0.766** | 40.8 / 38.0 / 33.7 |
+| ring | 0.818 | 0.8341 / 0.8362 / 0.8353 | 0.823 | 41.3 / 38.6 / 34.0 |
+| hline | 0.795 | 0.8083 / 0.8100 / 0.8097 | 0.815 | 41.2 / 41.9 / 42.4 |
+| vline | 0.798 | 0.8170 / 0.8186 / 0.8177 | 0.823 | 40.9 / 40.7 / 41.0 |
+| wide (⅓ height) | 0.814 | 0.8252 / 0.8272 / 0.8265 | 0.825 | 42.4 / 41.8 / 42.4 |
+| tall (⅓ width) | 0.815 | 0.8306 / 0.8320 / 0.8315 | 0.827 | 42.7 / 42.1 / 42.8 |
+
+FPS is from the seed-0 runs and varies by about ±1 between runs.
+
+**Findings**
+- **Size matters more than shape.** At size 13 (the paper's value), rect, ellipse, cross and ring are within seed noise of each other (about ±0.001). Going down to 7 or up to 21 costs rect 0.01–0.02.
+- **Thinner shapes need to be bigger.** Cross, the lines and wide/tall cover fewer pixels, and they all do better at 21 than at 13, the opposite of rect. Cross at 21 (0.833) matches rect at 13; the lines and wide/tall get closer but stay below it (0.815–0.827).
+- **Lines are worse than solid shapes.** hline loses about 0.025 at size 13 and vline about 0.016. A one-pixel line only closes gaps along one direction. vline does better than hline, probably because the gaps between fingers mostly run up and down.
+- **Speed:** rect, the lines and wide/tall stay at about 42 FPS at every size. OpenCV has a fast path for solid rectangles (lines are thin rectangles). Ellipse, diamond, triangle and ring slow down as they grow: ellipse at 21 is 25% slower (31.5 FPS).
+- **Ring** (hollow ellipse) works as well as a solid ellipse at 13. A likely reason: for shapes larger than the kernel, only the kernel's outer edge decides where dilate and erode reach, and that edge is the same for both. Not checked further.
+
+### The triangle shifts the mask
+
+The triangle is the only shape that is clearly worse at every seed (0.794 against 0.834 for rect). It isn't symmetric about its centre pixel. OpenCV's dilate and erode don't mirror the kernel, so closing and opening with an uneven kernel **moves** the mask instead of only smoothing it.
+
+Check: for each of the 209 scored frames, the mask was built with every shape from the same MediaPipe landmarks and the same colour samples. The table gives the mask's centre (centroid) compared with the rect mask's.
+
+| Shape (size 13) | Centre shift x (px) | Centre shift y (px, + = down) | IoU |
+|---|---|---|---|
+| diamond (symmetric, similar area) | −0.4 | +1.3 | 0.831 |
+| triangle (apex up) | −0.5 | **−3.0** | 0.793 |
+| triangle upside down (apex down) | +0.3 | **+5.0** | 0.802 |
+
+Every symmetric shape moves the centre down by 1–3 px compared with rect, because it fills less of the mask than a square does. The two triangles sit about 4 px either side of that, in opposite directions. Turning the kernel over reverses the shift, so the unevenness of the kernel causes it, not the triangle's outline. (Upside-down triangle: tested from a scratch script, not added to `--kernel`.)
+
+So the triangle's lower IoU is a mask that sits about 4 px off, not a worse outline. If an uneven kernel is wanted, its anchor would have to be moved to its centroid, or the kernel mirrored for the erode step.
+
 ### Watch out: changing the zone kernels makes IoU look better than it is
 
 My first version changed *all* kernels, including the hand zone. That seemed to improve IoU: ellipse 0.850 and cross 0.862, against 0.834 for rect. The gain doesn't hold up.

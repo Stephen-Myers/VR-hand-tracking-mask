@@ -1,3 +1,4 @@
+import argparse
 import mediapipe as mp
 import cv2
 import time
@@ -81,21 +82,95 @@ def draw_mask(image, mask, draw_zero=False, alpha=1.0, colors_dict=None):
     return img
 
 
-# Structuring elements for the morphology steps. Change the shape here (e.g. cv2.MORPH_ELLIPSE)
-# to compare kernel shapes; every mode uses these.
-KERNEL_SHAPES = {"rect": cv2.MORPH_RECT, "ellipse": cv2.MORPH_ELLIPSE, "cross": cv2.MORPH_CROSS}
+def _odd(n):
+    """Round to the nearest odd number of at least 3, so a kernel has a centre pixel."""
+    n = max(3, int(round(n)))
+    return n if n % 2 else n + 1
 
 
-def set_kernels(shape="rect"):
-    """Set the shape of the edge-cleanup kernels (closing/opening and final dilation).
-    The hand-zone kernels stay rectangular so the zone, which also clips the ground truth
-    during scoring, is the same for every shape and IoU stays comparable."""
-    global kernel_dilation, kernel_dilation_mask, kernel_closing, kernel_dilation2
-    k = KERNEL_SHAPES[shape]
+def _cv_shape(morph):
+    return lambda k: cv2.getStructuringElement(morph, (k, k))
+
+
+def _diamond(k):
+    r = k // 2
+    y, x = np.ogrid[-r:r + 1, -r:r + 1]
+    return (np.abs(x) + np.abs(y) <= r).astype(np.uint8)
+
+
+def _triangle(k):
+    # Apex at the top centre, base along the bottom row. Not symmetric about the centre pixel.
+    img = np.zeros((k, k), np.uint8)
+    cv2.fillPoly(img, [np.array([[k // 2, 0], [0, k - 1], [k - 1, k - 1]], np.int32)], 1)
+    return img
+
+
+def _ring(k):
+    # Ellipse with the middle cut out; the wall is about a quarter of the size thick.
+    outer = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k, k))
+    t = max(1, k // 4)
+    inner = np.zeros_like(outer)
+    inner[t:k - t, t:k - t] = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (k - 2 * t, k - 2 * t))
+    return outer & (1 - inner)
+
+
+# Shapes for the edge-cleanup kernels. Each builder takes the size k (odd) and returns a 0/1 array.
+# The ORDER matters: the desktop and headset menus number the shapes in this order, and the Quest
+# client sends that number to stream_server.py. Add new shapes at the end only.
+KERNEL_SHAPES = {
+    "rect": _cv_shape(cv2.MORPH_RECT),
+    "ellipse": _cv_shape(cv2.MORPH_ELLIPSE),
+    "cross": _cv_shape(cv2.MORPH_CROSS),
+    "diamond": _diamond,
+    "triangle": _triangle,
+    "ring": _ring,
+    "hline": lambda k: np.ones((1, k), np.uint8),
+    "vline": lambda k: np.ones((k, 1), np.uint8),
+    "wide": lambda k: np.ones((_odd(k / 3), k), np.uint8),
+    "tall": lambda k: np.ones((k, _odd(k / 3)), np.uint8),
+}
+# Size presets for the menus (size of the close/open kernel). 13 is the paper's value.
+KERNEL_SIZES = (7, 13, 21)
+DEFAULT_KERNEL_SIZE = 13
+
+kernel_shape, kernel_size = None, None  # what set_kernels() last applied
+
+
+def make_kernels(shape, size=DEFAULT_KERNEL_SIZE):
+    """Return (close/open kernel, final dilation kernel) for a shape. The dilation kernel keeps the
+    paper's 13:7 ratio to the close/open kernel (13 -> 7, 7 -> 5, 21 -> 11)."""
+    if size < 3 or size % 2 == 0:
+        raise ValueError(f"kernel size must be odd and at least 3, got {size}")
+    build = KERNEL_SHAPES[shape]
+    return build(size), build(_odd(size * 7 / 13))
+
+
+def set_kernels(shape="rect", size=DEFAULT_KERNEL_SIZE):
+    """Set the shape and size of the edge-cleanup kernels (closing/opening and final dilation).
+    The hand-zone kernels stay rectangular and fixed so the zone, which also clips the ground truth
+    during scoring, is the same for every shape and IoU stays comparable (see results.md)."""
+    global kernel_dilation, kernel_dilation_mask, kernel_closing, kernel_dilation2, kernel_shape, kernel_size
     kernel_dilation = cv2.getStructuringElement(cv2.MORPH_RECT, (21, 21))
     kernel_dilation_mask = cv2.getStructuringElement(cv2.MORPH_RECT, (3, 3))
-    kernel_closing = cv2.getStructuringElement(k, (13, 13))
-    kernel_dilation2 = cv2.getStructuringElement(k, (7, 7))
+    kernel_closing, kernel_dilation2 = make_kernels(shape, size)
+    kernel_shape, kernel_size = shape, size
+
+
+def draw_kernel(kernel, cell=8, fg=(255, 255, 255), bg=(40, 40, 40)):
+    """Picture of a kernel as a BGR image, one cell x cell square per element, for figures and menus."""
+    img = np.where(kernel[:, :, None] > 0, np.array(fg, np.uint8), np.array(bg, np.uint8)).astype(np.uint8)
+    return cv2.resize(img, (kernel.shape[1] * cell, kernel.shape[0] * cell), interpolation=cv2.INTER_NEAREST)
+
+
+def kernel_size_arg(text):
+    """argparse type for --kernel-size."""
+    try:
+        size = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"not a number: {text!r}")
+    if size < 3 or size % 2 == 0:
+        raise argparse.ArgumentTypeError(f"must be odd and at least 3, got {size}")
+    return size
 
 
 set_kernels("rect")
@@ -299,13 +374,14 @@ def run_dataset(seqs, iters, show):
 
 
 if __name__ == "__main__":
-    import argparse
     parser = argparse.ArgumentParser(description="Hand segmentation on Ego2Hands eval sequences or a live camera.")
     parser.add_argument("--video", help="Run live mode on a video file instead of the dataset.")
     parser.add_argument("--headless", action="store_true", help="Live mode: no window (for batch runs).")
     parser.add_argument("--save", help="Live mode: write the overlay video to this .mp4 path.")
     parser.add_argument("--width", type=int, help="Live mode: scale frames to this width first (Ego2Hands is 800).")
     parser.add_argument("--kernel", choices=list(KERNEL_SHAPES), default="rect", help="Shape of the edge-cleanup kernels.")
+    parser.add_argument("--kernel-size", type=kernel_size_arg, default=DEFAULT_KERNEL_SIZE,
+                        help="Size of the close/open kernel (odd, default 13); the final dilation scales with it.")
     parser.add_argument("--seed", type=int, default=0, help="Random seed for the colour sampling (repeatable runs).")
     parser.add_argument("--camera", type=int, nargs="?", const=0, default=None,
                         help="Run live on a camera (default index 0) instead of the dataset.")
@@ -314,7 +390,7 @@ if __name__ == "__main__":
     parser.add_argument("--seqs", type=int, nargs="+", default=[8], help="Dataset mode: Ego2Hands eval sequence numbers.")
     args = parser.parse_args()
     np.random.seed(args.seed)
-    set_kernels(args.kernel)
+    set_kernels(args.kernel, args.kernel_size)
 
     # Mediapipe settings
     mp_hands = mp.solutions.hands

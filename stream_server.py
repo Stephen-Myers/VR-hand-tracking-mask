@@ -75,10 +75,11 @@ def main():
     parser.add_argument("--host", default="0.0.0.0", help="Address to listen on (0.0.0.0 = all network cards).")
     parser.add_argument("--port", type=int, default=5005)
     parser.add_argument("--kernel", choices=list(hs.KERNEL_SHAPES), default="rect")
+    parser.add_argument("--kernel-size", type=hs.kernel_size_arg, default=hs.DEFAULT_KERNEL_SIZE)
     parser.add_argument("--show", action="store_true", help="Show what the server receives, with the mask.")
     args = parser.parse_args()
 
-    hs.set_kernels(args.kernel)
+    hs.set_kernels(args.kernel, args.kernel_size)
     hs.mp_drawing = hs.mp_drawing_styles = custom_drawing
 
     with mp.solutions.hands.Hands(min_detection_confidence=0.6, min_tracking_confidence=0.6,

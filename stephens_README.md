@@ -67,10 +67,15 @@ The first window is slow because each frame is segmented 100 times before anythi
 | `--seqs 8 9` | Ego2Hands sequences to run |
 | `--iters N` | Process each frame N times (for the per-stage timing printout) |
 | `--seed N` | Seed for the colour sampling. Runs with the same seed give the same result |
-| `--kernel rect\|ellipse\|cross` | Shape of the edge-cleanup kernels |
+| `--kernel rect\|ellipse\|cross\|diamond\|triangle\|ring\|hline\|vline\|wide\|tall` | Shape of the edge-cleanup kernels |
+| `--kernel-size N` | Size of the close/open kernel (odd, default 13). The final dilation scales with it: 7 → 5, 13 → 7, 21 → 11 |
 | `--video clip.mp4` | Live overlay on a video file |
 | `--camera [index]` | Live overlay from a camera |
 | `--headless` | Live mode without a window |
 | `--save out.mp4` | Live mode: write the overlay video |
+
+`stream_server.py` takes the same `--kernel` and `--kernel-size` options.
+
+`kernel_figure.py` draws every shape at each menu size (7, 13, 21) into `figures/kernels.png`.
 
 Results so far are in `results.md`.
